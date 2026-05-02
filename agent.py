@@ -32,6 +32,7 @@ from google.genai import types
 
 from computer import BrowserSession, GridCell, screenshot_grid, click_cell, click_at, \
     double_click_at, right_click_at, type_text, press_key, scroll
+from verifier import Verifier, VerificationResult
 
 MODEL = "claude-opus-4-5"
 
@@ -88,16 +89,18 @@ def _extract_json(raw: str) -> dict:
     return json.loads(match.group(0))
 
 
-def _build_html_message(html: str, goal: str, history_summary: str) -> list[dict]:
+def _build_html_message(html: str, goal: str, history_summary: str, verification_summary: str = "") -> list[dict]:
+    verif_section = f"\nLAST VERIFICATION RESULTS: {verification_summary}" if verification_summary else ""
     content = (
         f"GOAL: {goal}\n\n"
-        f"PROGRESS SO FAR: {history_summary}\n\n"
+        f"PROGRESS SO FAR: {history_summary}{verif_section}\n\n"
         f"[HTML MODE]\n{html}"
     )
     return [{"role": "user", "content": content}]
 
 
-def _build_screenshot_message(b64: str, goal: str, history_summary: str) -> list[dict]:
+def _build_screenshot_message(b64: str, goal: str, history_summary: str, verification_summary: str = "") -> list[dict]:
+    verif_section = f"\nLAST VERIFICATION RESULTS: {verification_summary}" if verification_summary else ""
     return [
         {
             "role": "user",
@@ -106,7 +109,7 @@ def _build_screenshot_message(b64: str, goal: str, history_summary: str) -> list
                     "type": "text",
                     "text": (
                         f"GOAL: {goal}\n\n"
-                        f"PROGRESS SO FAR: {history_summary}\n\n"
+                        f"PROGRESS SO FAR: {history_summary}{verif_section}\n\n"
                         "[SCREENSHOT MODE] The image below has a red grid overlay. "
                         "Columns are labelled A-T (left→right), rows 1-15 (top→bottom). "
                         "Identify the best cell and action to take."
@@ -199,24 +202,36 @@ def create_model(provider: str, api_key: str) -> BaseModel:
     else:
         raise ValueError(provider)
 class Agent:
-    def __init__(self, browser: BrowserSession, goal: str,model: BaseModel, max_steps: int = 20) -> None:
+    # How many times to retry a failed action before moving on
+    MAX_RETRIES = 2
+    # Minimum confidence below which we treat a verification as "uncertain"
+    CONFIDENCE_THRESHOLD = 0.5
+
+    def __init__(self, browser: BrowserSession, goal: str, model: BaseModel, max_steps: int = 20) -> None:
         self.browser = browser
         self.goal = goal
         self.max_steps = max_steps
-        self.model = model   # inject dependency
-        self._history: list[str] = []   # short action log for context
-        self._cells: dict[str, GridCell] = {}   # updated each screenshot turn
-
-    # ── Internal helpers ──────────────────────────────────────────────────────
+        self.model = model
+        self._history: list[str] = []
+        self._cells: dict[str, GridCell] = {}
+        self._verifier = Verifier(browser, model)
+        self._verification_log: list[VerificationResult] = []
 
     def _history_summary(self) -> str:
         if not self._history:
             return "No actions taken yet."
-        return " → ".join(self._history[-6:])   # last 6 steps
+        return " → ".join(self._history[-6:])
 
     def _ask(self, messages: list[dict]) -> dict:
         raw = self.model.generate(messages, SYSTEM_PROMPT)
         return _extract_json(raw)
+
+    def _verification_summary(self) -> str:
+        """Last 3 verification results as a compact string for the agent's context."""
+        if not self._verification_log:
+            return ""
+        recent = self._verification_log[-3:]
+        return "  |  ".join(str(r) for r in recent)
 
     def _execute(self, action: dict) -> str:
         """Execute one action dict. Returns a short description for the history log."""
@@ -290,7 +305,13 @@ class Agent:
     def run(self, start_mode: str = "html") -> None:
         """
         Run the agent loop until done or max_steps reached.
-        start_mode: "html" | "screenshot"
+        Each step:
+          1. Build prompt (html or screenshot)
+          2. Ask the model for an action
+          3. Snapshot pre-state
+          4. Execute the action (with retries on verification failure)
+          5. Verify result → append to history
+          6. Auto-switch mode on repeated failures
         """
         current_mode = start_mode
         print(f"\n🤖 Agent starting. Goal: {self.goal}\n{'─'*60}")
@@ -298,16 +319,23 @@ class Agent:
         for step in range(1, self.max_steps + 1):
             print(f"\nStep {step}/{self.max_steps} — mode: {current_mode}")
 
-            # ── Build the prompt ──────────────────────────────────────────────
+            # ── Build prompt ──────────────────────────────────────────────────
+            verif_ctx = self._verification_summary()
             if current_mode == "html":
                 html = self.browser.get_html()
-                messages = _build_html_message(html, self.goal, self._history_summary())
+                messages = _build_html_message(html, self.goal, self._history_summary(), verif_ctx)
             else:
                 b64, self._cells = screenshot_grid()
-                messages = _build_screenshot_message(b64, self.goal, self._history_summary())
+                messages = _build_screenshot_message(b64, self.goal, self._history_summary(), verif_ctx)
 
-            # ── Ask Claude ────────────────────────────────────────────────────
-            action = self._ask(messages)
+            # ── Ask model ─────────────────────────────────────────────────────
+            try:
+                action = self._ask(messages)
+            except Exception as e:
+                print(f"  ✗ Model error: {e}")
+                self._history.append(f"[model-error: {e}]")
+                continue
+
             print(f"  ↳ action={action.get('action')!r}  reason={action.get('reasoning')!r}")
 
             # ── Handle mode switches ──────────────────────────────────────────
@@ -323,17 +351,74 @@ class Agent:
 
             if action["action"] == "done":
                 print(f"\n✅ Done after {step} steps.")
+                self._print_verification_summary()
                 return
 
-            # ── Execute ───────────────────────────────────────────────────────
-            try:
-                desc = self._execute(action)
-                self._history.append(desc)
-                print(f"  ✓ {desc}")
-            except Exception as e:
-                print(f"  ✗ Error: {e}")
-                self._history.append(f"[error: {e}]")
-                # On error, switch to screenshot for a fresh look
-                current_mode = "screenshot"
+            # ── Execute with verification + retry ─────────────────────────────
+            last_result = None
+            for attempt in range(1, self.MAX_RETRIES + 2):   # +2 → 1 try + MAX_RETRIES
+                if attempt > 1:
+                    print(f"  ↻ Retry {attempt - 1}/{self.MAX_RETRIES}")
 
-        print(f"\n⚠️  Reached max_steps ({self.max_steps}).")
+                # Snapshot before
+                pre_state = self._verifier.snapshot(action)
+
+                try:
+                    desc = self._execute(action)
+                except Exception as e:
+                    print(f"  ✗ Execute error: {e}")
+                    self._history.append(f"[exec-error: {e}]")
+                    # Force screenshot mode for a fresh look
+                    current_mode = "screenshot"
+                    break
+
+                # Verify after
+                result = self._verifier.verify(action, pre_state, self.goal)
+                self._verification_log.append(result)
+                last_result = result
+
+                status = "✓" if result.success else "✗"
+                conf   = f"{result.confidence:.0%}"
+                print(f"  {status} [{conf}] {result.observation}")
+
+                if result.success or result.confidence < self.CONFIDENCE_THRESHOLD:
+                    # Success, or we're not confident enough to retry (might be a
+                    # false negative from the verifier itself)
+                    self._history.append(
+                        f"{desc} [{status}{conf}]"
+                    )
+                    break
+
+                if attempt <= self.MAX_RETRIES:
+                    # Verification failed with confidence — inject hint into history
+                    # so the *next* model call knows what went wrong
+                    hint = result.retry_hint
+                    self._history.append(f"{desc} [FAILED: {result.observation}]")
+                    if hint:
+                        print(f"  ↳ hint: {hint}")
+                    # If we've failed twice in html mode, escalate to screenshot
+                    if current_mode == "html" and attempt == self.MAX_RETRIES:
+                        print("  Escalating to screenshot mode after repeated failures")
+                        current_mode = "screenshot"
+                else:
+                    # Out of retries
+                    self._history.append(f"{desc} [GAVE-UP after {attempt} tries]")
+                    print(f"  Gave up after {attempt} attempts.")
+
+        print(f"\n  Reached max_steps ({self.max_steps}).")
+        self._print_verification_summary()
+
+    def _print_verification_summary(self) -> None:
+        if not self._verification_log:
+            return
+        passed  = sum(1 for r in self._verification_log if r.success)
+        total   = len(self._verification_log)
+        avg_conf = sum(r.confidence for r in self._verification_log) / total
+        print(f"\n{'─'*60}")
+        print(f"Verification summary: {passed}/{total} passed  avg confidence {avg_conf:.0%}")
+        # Print any failures
+        failures = [r for r in self._verification_log if not r.success]
+        for r in failures:
+            print(f"  ✗ {r.observation}")
+            if r.retry_hint:
+                print(f"    → {r.retry_hint}")
